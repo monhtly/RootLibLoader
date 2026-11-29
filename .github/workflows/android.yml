@@ -1,0 +1,42 @@
+name: Android CI
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Install Gradle 8.7
+        run: |
+          wget -q https://services.gradle.org/distributions/gradle-8.7-bin.zip
+          unzip -q gradle-8.7-bin.zip -d $HOME
+          echo "$HOME/gradle-8.7/bin" >> $GITHUB_PATH
+
+      - name: Fetch frida-inject into assets
+        run: |
+          mkdir -p app/src/main/assets
+          curl -L -o /tmp/frida-inject.xz https://github.com/frida/frida/releases/download/17.28.0/frida-inject-17.28.0-android-arm64.xz
+          echo "386569c56bc69ed7dc4370f45c60d877  /tmp/frida-inject.xz" | md5sum -c -
+          unxz -c /tmp/frida-inject.xz > app/src/main/assets/frida-inject
+          ls -la app/src/main/assets/
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: rootlibloader-debug
+          path: app/build/outputs/apk/debug/*.apk
