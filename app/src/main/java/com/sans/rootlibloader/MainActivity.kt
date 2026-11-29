@@ -111,6 +111,15 @@ class MainActivity : Activity() {
         loadParams.bottomMargin = dp(12)
         root.addView(loadButton, loadParams)
 
+        val verifyButton = Button(this).apply {
+            text = "VERIFY"
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setOnClickListener { onVerify() }
+        }
+        root.addView(verifyButton, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
         root.addView(TextView(this).apply { text = "Log" })
         logView = TextView(this).apply {
             textSize = 13f
@@ -143,24 +152,6 @@ class MainActivity : Activity() {
             Pair(code, out)
         } catch (e: Exception) {
             Pair(-1, e.toString())
-        }
-    }
-
-    /** Runs one command as root, streaming each output line to the log. */
-    private fun runSuStream(cmd: String): Int {
-        return try {
-            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-            val reader = p.inputStream.bufferedReader()
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                log(line!!)
-            }
-            val err = p.errorStream.bufferedReader().readText()
-            if (err.isNotBlank()) log(err.trim())
-            p.waitFor()
-        } catch (e: Exception) {
-            log("Error: $e")
-            -1
         }
     }
 
@@ -309,13 +300,62 @@ class MainActivity : Activity() {
         }
         log("Game PID: $pid")
 
-        // 4. Inject.
+        // 4. Inject, detached — frida-inject stays attached in the
+        // background; its output goes to inject.log (stderr merged in,
+        // so nothing can deadlock waiting on a stream).
         log("Injecting...")
-        val code = runSuStream("$TMP/frida-inject -p $pid -s $TMP/load-lib.js")
-        if (code == 0) {
-            log("Done — check the game, the mod should be live")
+        runSu("nohup $TMP/frida-inject -p $pid -s $TMP/load-lib.js > $TMP/inject.log 2>&1 &")
+        Thread.sleep(4000)
+        val (_, injectLog) = runSu("cat $TMP/inject.log")
+        if (injectLog.isNotBlank()) {
+            log(injectLog.trim())
         } else {
-            log("frida-inject exited with code $code")
+            log("(no output from frida-inject yet)")
+        }
+
+        // 5. Verify — one verdict line.
+        doVerify()
+    }
+
+    // ---------- Verify ----------
+
+    private fun onVerify() {
+        Thread { doVerify() }.start()
+    }
+
+    /** Checks whether the mod is actually live in the game, prints one verdict. */
+    private fun doVerify() {
+        val pkg = packageEdit.text.toString().trim()
+        if (!pkg.matches(Regex("[A-Za-z0-9._]+"))) {
+            log("Bad package name: $pkg")
+            return
+        }
+        val (pidCode, pidOut) = runSu("pidof $pkg")
+        val pid = pidOut.trim().split("\\s+".toRegex()).firstOrNull().orEmpty()
+        if (pidCode != 0 || pid.isEmpty() || !pid.all { it.isDigit() }) {
+            log("VERDICT: Game isn't running — launch $pkg first")
+            return
+        }
+        // a. Is the .so mapped into the game process?
+        val (_, mapsOut) = runSu("grep -c libmod.so /proc/$pid/maps")
+        val count = mapsOut.trim().toIntOrNull() ?: 0
+        if (count == 0) {
+            log("VERDICT: NOT LIVE — the .so is not inside the game, the load failed")
+            return
+        }
+        // b. Did the mod's hooks fire? Mods log to logcat; the loader
+        // script's own output is in inject.log.
+        val (_, logOut) = runSu("logcat -d -s TimescaleMod VANTA_SPEED | tail -10")
+        if (logOut.isNotBlank()) log(logOut.trim())
+        val (_, injectOut) = runSu("cat $TMP/inject.log")
+        val combined = logOut + "\n" + injectOut
+        val live = combined.contains("both hooks installed") ||
+            combined.contains("hooked Time.set_timeScale") ||
+            combined.contains("OK loaded")
+        if (live) {
+            log("VERDICT: MOD LIVE")
+        } else {
+            log("VERDICT: LOADED BUT NOT RUNNING — the .so is in the game but its hooks never fired. Wait 30s and tap VERIFY again")
         }
     }
 }
